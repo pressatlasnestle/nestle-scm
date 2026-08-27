@@ -13,10 +13,16 @@ import {
   type PeriodKey,
 } from "@/lib/articles/period";
 import type { CodingScope } from "@/lib/analysis/coding-batch";
+import type {
+  ActiveArticleSelectionScope,
+  ArticleChannelFilter,
+  ArticleStatusFilter,
+} from "@/lib/articles/filter-scope";
 import {
   excludeArticle,
   deleteArticle,
   bulkExcludeArticles,
+  selectAllActiveArticleIds,
   countArticlesToCode,
   runAiCoding,
 } from "./actions";
@@ -72,10 +78,10 @@ export type ArticleRow = {
 
 export type FilterState = {
   q: string;
-  channel: string;
+  channel: ArticleChannelFilter;
   neg: boolean;
   sflag: boolean;
-  status: string;
+  status: ArticleStatusFilter;
   period: PeriodKey;
   from: string | null;
   to: string | null;
@@ -288,15 +294,29 @@ export function ArticlesView({
   >(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Bulk selection (curate only). Only rows on the current page are selectable;
-  // selection is cleared whenever the view (filters/page) changes.
+  // Bulk selection (curate only). IDs may span pages after "Select all".
+  // A page or sort change preserves the set because membership has not
+  // changed; any actual membership filter change clears it.
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selectingAll, setSelectingAll] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
-  const filterKey = JSON.stringify(filters);
+  const selectionScope: ActiveArticleSelectionScope = {
+    period: filters.period,
+    from: filters.from,
+    to: filters.to,
+    channel: filters.channel,
+    q: filters.q,
+    neg: filters.neg,
+    sflag: filters.sflag,
+  };
+  const selectionKey = JSON.stringify({
+    ...selectionScope,
+    status: filters.status,
+  });
   useEffect(() => {
     setSelected(new Set());
-  }, [filterKey]);
+  }, [selectionKey]);
 
   function toggleRow(id: string) {
     setSelected((prev) => {
@@ -313,11 +333,32 @@ export function ArticlesView({
     .map((r) => r.id);
 
   function toggleAll() {
-    setSelected((prev) =>
-      prev.size >= excludableIds.length && excludableIds.length > 0
-        ? new Set()
-        : new Set(excludableIds)
-    );
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const pageIsSelected =
+        excludableIds.length > 0 && excludableIds.every((id) => next.has(id));
+      for (const id of excludableIds) {
+        if (pageIsSelected) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function selectAllActive() {
+    setSelectingAll(true);
+    startTransition(async () => {
+      const res = await selectAllActiveArticleIds(selectionScope);
+      setSelectingAll(false);
+      if (!res.ok) {
+        toast.error(res.error);
+        return;
+      }
+      setSelected(new Set(res.ids));
+      toast.success(
+        `Selected ${res.ids.length} active article${res.ids.length === 1 ? "" : "s"}.`
+      );
+    });
   }
 
   function runBulk() {
@@ -470,7 +511,8 @@ export function ArticlesView({
 
   const colCount = 8 + (canCurate ? 2 : 0);
   const allOnPageSelected =
-    excludableIds.length > 0 && selected.size >= excludableIds.length;
+    excludableIds.length > 0 && excludableIds.every((id) => selected.has(id));
+  const someOnPageSelected = excludableIds.some((id) => selected.has(id));
 
   return (
     <>
@@ -612,6 +654,21 @@ export function ArticlesView({
               ✦ AI Analysis
             </button>
           )}
+          {canCurate && filters.status === "active" && total > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={selectAllActive}
+              disabled={pending || selectingAll || selected.size === total}
+              title="Select every active article matching the current filters, including articles on other pages."
+            >
+              {selectingAll
+                ? "Selecting…"
+                : selected.size === total
+                  ? `All ${total} active selected`
+                  : `Select all ${total} active`}
+            </button>
+          )}
           <span className="cell-sub" style={{ marginLeft: "auto" }}>
             {total === 0
               ? "No articles"
@@ -668,7 +725,7 @@ export function ArticlesView({
                         ref={(el) => {
                           if (el)
                             el.indeterminate =
-                              selected.size > 0 && !allOnPageSelected;
+                              someOnPageSelected && !allOnPageSelected;
                         }}
                         onChange={toggleAll}
                         disabled={excludableIds.length === 0}

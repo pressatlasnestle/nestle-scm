@@ -7,6 +7,11 @@ import { getSessionContext } from "@/lib/auth";
 import { toActionError, type ActionResult } from "@/lib/actions/result";
 import { codeArticles } from "@/lib/analysis/coding";
 import {
+  activeSelectionScope,
+  applyArticleFilterScope,
+  type ActiveArticleSelectionScope,
+} from "@/lib/articles/filter-scope";
+import {
   countCodingCandidates,
   loadCodingCandidates,
   MAX_CODING_BATCH,
@@ -14,6 +19,10 @@ import {
 } from "@/lib/analysis/coding-batch";
 
 const PATH = "/articles";
+const SELECT_IDS_PAGE_SIZE = 1000;
+// UUID filters are encoded into the PostgREST request URL. Batching keeps a
+// genuine cross-page selection below common proxy URL limits.
+const STATUS_CHANGE_BATCH_SIZE = 100;
 
 type StatusChange = "excluded" | "deleted";
 const AUDIT_ACTION: Record<StatusChange, string> = {
@@ -34,22 +43,38 @@ async function changeStatus(
   if (ids.length === 0) return { ok: false, error: "Nothing selected." };
 
   const supabase = await createClient();
+  const uniqueIds = [...new Set(ids)];
+  const changed: { id: string; headline: string }[] = [];
+  const changedAt = new Date().toISOString();
 
   // Soft status change — never a row delete. dedup_key must survive as a
   // tombstone so the ingestion pipeline never re-captures the story.
-  const { data, error } = await supabase
-    .from("articles")
-    .update({
-      status,
-      status_changed_by: ctx.userId,
-      status_changed_at: new Date().toISOString(),
-    })
-    .in("id", ids)
-    .select("id, headline");
+  for (let offset = 0; offset < uniqueIds.length; offset += STATUS_CHANGE_BATCH_SIZE) {
+    const batch = uniqueIds.slice(offset, offset + STATUS_CHANGE_BATCH_SIZE);
+    const { data, error } = await supabase
+      .from("articles")
+      .update({
+        status,
+        status_changed_by: ctx.userId,
+        status_changed_at: changedAt,
+      })
+      .in("id", batch)
+      .select("id, headline");
 
-  if (error) return { ok: false, error: toActionError(error) };
+    if (error) {
+      if (changed.length > 0) revalidatePath(PATH);
+      return {
+        ok: false,
+        count: changed.length,
+        error:
+          changed.length > 0
+            ? `${toActionError(error)} ${changed.length} article(s) changed before the operation stopped.`
+            : toActionError(error),
+      };
+    }
+    changed.push(...(data ?? []));
+  }
 
-  const changed = data ?? [];
   if (changed.length > 0) {
     // One audit row PER article, even for a bulk action — accountability stays
     // per-article.
@@ -79,6 +104,53 @@ export async function bulkExcludeArticles(
   ids: string[]
 ): Promise<ActionResult & { count?: number }> {
   return changeStatus(ids, "excluded");
+}
+
+/**
+ * Returns every active article ID in the panel's current filtered view.
+ *
+ * The table itself is intentionally paginated, so the client cannot derive
+ * this set from rendered rows. The same filter builder powers the page query
+ * and this action; the only extra rule here is that cross-page selection is
+ * always active-only, regardless of client input.
+ */
+export async function selectAllActiveArticleIds(
+  scope: ActiveArticleSelectionScope
+): Promise<
+  | { ok: true; ids: string[] }
+  | { ok: false; error: string }
+> {
+  const ctx = await getSessionContext();
+  if (!ctx.canCurate) {
+    return { ok: false, error: "You don't have permission to do that." };
+  }
+
+  try {
+    const supabase = await createClient();
+    const ids: string[] = [];
+    const activeScope = activeSelectionScope(scope);
+
+    for (let offset = 0; ; offset += SELECT_IDS_PAGE_SIZE) {
+      const { data, error } = await applyArticleFilterScope(
+        supabase.from("articles").select("id"),
+        activeScope
+      )
+        .order("id", { ascending: true })
+        .range(offset, offset + SELECT_IDS_PAGE_SIZE - 1);
+
+      if (error) return { ok: false, error: toActionError(error) };
+      const page = data ?? [];
+      ids.push(...page.map((article) => article.id));
+      if (page.length < SELECT_IDS_PAGE_SIZE) break;
+    }
+
+    return { ok: true, ids };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not select the articles.",
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
