@@ -1,26 +1,21 @@
 import { createClient } from "@/lib/supabase/server";
 import { getSessionContext } from "@/lib/auth";
 import {
-  applyRange,
   parseIsoDate,
   parsePeriodKey,
-  resolvePeriod,
   type PeriodKey,
 } from "@/lib/articles/period";
+import {
+  applyArticleFilterScope,
+  type ArticleChannelFilter,
+  type ArticleStatusFilter,
+} from "@/lib/articles/filter-scope";
 import { ArticlesView, type ArticleRow } from "./ArticlesView";
 
 export const dynamic = "force-dynamic";
 
 const PAGE_SIZE = 50;
 
-type ArticleStatusFilter = "active" | "excluded" | "deleted" | "all";
-type ChannelFilter =
-  | "all"
-  | "media_rss"
-  | "google_alerts"
-  | "google_news_seed"
-  | "newsapi_ai"
-  | "newsdata";
 type SortKey = "published" | "mentions";
 type SortDir = "asc" | "desc";
 
@@ -44,7 +39,7 @@ type SearchParams = {
  * has rows in the table and they must stay reachable — a filter that cannot
  * select an existing value hides data.
  */
-const CHANNELS: ChannelFilter[] = [
+const CHANNELS: ArticleChannelFilter[] = [
   "all",
   "media_rss",
   "google_alerts",
@@ -59,7 +54,7 @@ function parse(sp: SearchParams) {
     ? (sp.status as ArticleStatusFilter)
     : "active";
   const channel = (CHANNELS as string[]).includes(sp.channel ?? "")
-    ? (sp.channel as ChannelFilter)
+    ? (sp.channel as ArticleChannelFilter)
     : "all";
   const sort: SortKey = sp.sort === "mentions" ? "mentions" : "published";
   const dir: SortDir = sp.dir === "asc" ? "asc" : "desc";
@@ -82,22 +77,26 @@ export default async function ArticlesPage({
   const supabase = await createClient();
   const f = parse(await searchParams);
 
-  const range = resolvePeriod(f.period, { from: f.from, to: f.to });
   const sortCol = f.sort === "mentions" ? "keyword_mention_count" : "published_at";
 
-  let query = supabase
-    .from("articles")
-    .select(
-      "id, headline, url, media, source_channel, published_at, matched_keywords, matched_negative_keywords, keyword_mention_count, word_count, status, ai_sorting_status, ai_sorting_flagged, ai_sorting_reasoning, coded_status, ai_sentiment, ai_themes, ai_relevance_score, impact_rationale",
-      { count: "exact" }
-    );
-
-  if (f.status !== "all") query = query.eq("status", f.status);
-  if (f.channel !== "all") query = query.eq("source_channel", f.channel);
-  if (f.neg) query = query.not("matched_negative_keywords", "is", null);
-  if (f.sflag) query = query.eq("ai_sorting_flagged", true);
-  if (f.q) query = query.ilike("headline", `%${f.q}%`);
-  query = applyRange(query, range);
+  const query = applyArticleFilterScope(
+    supabase
+      .from("articles")
+      .select(
+        "id, headline, url, media, source_channel, published_at, matched_keywords, matched_negative_keywords, keyword_mention_count, word_count, status, ai_sorting_status, ai_sorting_flagged, ai_sorting_reasoning, coded_status, ai_sentiment, ai_themes, ai_relevance_score, impact_rationale",
+        { count: "exact" }
+      ),
+    {
+      q: f.q,
+      channel: f.channel,
+      neg: f.neg,
+      sflag: f.sflag,
+      status: f.status,
+      period: f.period,
+      from: f.from,
+      to: f.to,
+    }
+  );
 
   const from = (f.page - 1) * PAGE_SIZE;
   const to = from + PAGE_SIZE - 1;
