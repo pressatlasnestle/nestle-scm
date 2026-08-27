@@ -5,6 +5,10 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getSessionContext } from "@/lib/auth";
 import { toActionError, type ActionResult } from "@/lib/actions/result";
+import {
+  applyArticleFilters,
+  type ArticleFilterScope,
+} from "@/lib/articles/filter";
 import { codeArticles } from "@/lib/analysis/coding";
 import {
   countCodingCandidates,
@@ -14,6 +18,8 @@ import {
 } from "@/lib/analysis/coding-batch";
 
 const PATH = "/articles";
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type StatusChange = "excluded" | "deleted";
 const AUDIT_ACTION: Record<StatusChange, string> = {
@@ -79,6 +85,66 @@ export async function bulkExcludeArticles(
   ids: string[]
 ): Promise<ActionResult & { count?: number }> {
   return changeStatus(ids, "excluded");
+}
+
+/**
+ * Excludes every selectable article in the current filtered result set.
+ *
+ * The filter is applied again on the server at mutation time. The browser only
+ * sends the scope and any rows the analyst explicitly unchecked, so this does
+ * not depend on loading every matching article id into client state.
+ */
+export async function bulkExcludeFilteredArticles(
+  scope: ArticleFilterScope,
+  exceptIds: string[] = []
+): Promise<ActionResult & { count?: number }> {
+  const ctx = await getSessionContext();
+  if (!ctx.canCurate) {
+    return { ok: false, error: "You don't have permission to do that." };
+  }
+
+  const validExceptIds = exceptIds.filter((id) => UUID_PATTERN.test(id));
+  if (validExceptIds.length !== exceptIds.length) {
+    return { ok: false, error: "The selection contained an invalid article id." };
+  }
+
+  const supabase = await createClient();
+  const changedAt = new Date().toISOString();
+  let query = applyArticleFilters(
+    supabase
+      .from("articles")
+      .update({
+        status: "excluded",
+        status_changed_by: ctx.userId,
+        status_changed_at: changedAt,
+      })
+      // Rows already excluded can appear when the status filter is "all", but
+      // they are not selectable and must not be counted or audited again.
+      .neq("status", "excluded"),
+    scope
+  );
+
+  if (validExceptIds.length > 0) {
+    query = query.not("id", "in", `(${validExceptIds.join(",")})`);
+  }
+
+  const { data, error } = await query.select("id, headline");
+  if (error) return { ok: false, error: toActionError(error) };
+
+  const changed = data ?? [];
+  if (changed.length > 0) {
+    const rows = changed.map((article) => ({
+      actor_id: ctx.userId,
+      action: AUDIT_ACTION.excluded,
+      target_type: "article",
+      target_id: article.id,
+      metadata: { headline: article.headline, status: "excluded" },
+    }));
+    await supabase.from("audit_log").insert(rows);
+  }
+
+  revalidatePath(PATH);
+  return { ok: true, count: changed.length };
 }
 
 // ---------------------------------------------------------------------------

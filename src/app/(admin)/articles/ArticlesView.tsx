@@ -13,10 +13,12 @@ import {
   type PeriodKey,
 } from "@/lib/articles/period";
 import type { CodingScope } from "@/lib/analysis/coding-batch";
+import type { ArticleFilterScope } from "@/lib/articles/filter";
 import {
   excludeArticle,
   deleteArticle,
   bulkExcludeArticles,
+  bulkExcludeFilteredArticles,
   countArticlesToCode,
   runAiCoding,
 } from "./actions";
@@ -70,15 +72,7 @@ export type ArticleRow = {
   impact_rationale: string | null;
 };
 
-export type FilterState = {
-  q: string;
-  channel: string;
-  neg: boolean;
-  sflag: boolean;
-  status: string;
-  period: PeriodKey;
-  from: string | null;
-  to: string | null;
+export type FilterState = ArticleFilterScope & {
   sort: string;
   dir: string;
   page: number;
@@ -267,12 +261,14 @@ function sentimentCell(row: ArticleRow) {
 export function ArticlesView({
   rows,
   total,
+  selectableTotal,
   pageSize,
   canCurate,
   filters,
 }: {
   rows: ArticleRow[];
   total: number;
+  selectableTotal: number;
   pageSize: number;
   canCurate: boolean;
   filters: FilterState;
@@ -288,17 +284,53 @@ export function ArticlesView({
   >(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Bulk selection (curate only). Only rows on the current page are selectable;
-  // selection is cleared whenever the view (filters/page) changes.
+  // Explicit selections can span pages. "All filtered" is represented as a
+  // mode plus an exception set, so selecting hundreds of rows does not require
+  // sending every id to the browser.
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [allFilteredSelected, setAllFilteredSelected] = useState(false);
+  const [deselectedFromAll, setDeselectedFromAll] = useState<Set<string>>(
+    new Set()
+  );
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
-  const filterKey = JSON.stringify(filters);
+  const selectionKey = JSON.stringify({
+    q: filters.q,
+    channel: filters.channel,
+    neg: filters.neg,
+    sflag: filters.sflag,
+    status: filters.status,
+    period: filters.period,
+    from: filters.from,
+    to: filters.to,
+  });
   useEffect(() => {
     setSelected(new Set());
-  }, [filterKey]);
+    setAllFilteredSelected(false);
+    setDeselectedFromAll(new Set());
+  }, [selectionKey]);
+
+  const filterScope: ArticleFilterScope = {
+    q: filters.q,
+    channel: filters.channel,
+    neg: filters.neg,
+    sflag: filters.sflag,
+    status: filters.status,
+    period: filters.period,
+    from: filters.from,
+    to: filters.to,
+  };
 
   function toggleRow(id: string) {
+    if (allFilteredSelected) {
+      setDeselectedFromAll((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      return;
+    }
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -312,24 +344,64 @@ export function ArticlesView({
     .filter((r) => r.status !== "excluded")
     .map((r) => r.id);
 
+  function isRowSelected(id: string) {
+    return allFilteredSelected
+      ? !deselectedFromAll.has(id)
+      : selected.has(id);
+  }
+
+  const selectedOnPageCount = excludableIds.filter(isRowSelected).length;
+  const allOnPageSelected =
+    excludableIds.length > 0 && selectedOnPageCount === excludableIds.length;
+  const selectionCount = allFilteredSelected
+    ? Math.max(0, selectableTotal - deselectedFromAll.size)
+    : selected.size;
+
   function toggleAll() {
+    if (allFilteredSelected) {
+      setDeselectedFromAll((prev) => {
+        const next = new Set(prev);
+        for (const id of excludableIds) {
+          if (allOnPageSelected) next.add(id);
+          else next.delete(id);
+        }
+        return next;
+      });
+      return;
+    }
     setSelected((prev) =>
-      prev.size >= excludableIds.length && excludableIds.length > 0
-        ? new Set()
-        : new Set(excludableIds)
+      allOnPageSelected
+        ? new Set([...prev].filter((id) => !excludableIds.includes(id)))
+        : new Set([...prev, ...excludableIds])
     );
   }
 
+  function selectAllFiltered() {
+    setSelected(new Set());
+    setDeselectedFromAll(new Set());
+    setAllFilteredSelected(true);
+  }
+
+  function clearSelection() {
+    setSelected(new Set());
+    setDeselectedFromAll(new Set());
+    setAllFilteredSelected(false);
+  }
+
   function runBulk() {
-    const ids = [...selected];
-    if (ids.length === 0) return;
+    if (selectionCount === 0) return;
     setBulkBusy(true);
     startTransition(async () => {
-      const res = await bulkExcludeArticles(ids);
+      const res = allFilteredSelected
+        ? await bulkExcludeFilteredArticles(filterScope, [
+            ...deselectedFromAll,
+          ])
+        : await bulkExcludeArticles([...selected]);
       setBulkBusy(false);
       setBulkOpen(false);
-      setSelected(new Set());
-      if (res.ok) toast.success(`Excluded ${res.count ?? ids.length} articles.`);
+      clearSelection();
+      if (res.ok)
+        toast.success(`Excluded ${res.count ?? selectionCount} articles.`);
       else toast.error(res.error);
     });
   }
@@ -356,15 +428,7 @@ export function ArticlesView({
   const [codingCap, setCodingCap] = useState<number | null>(null);
   const [codingError, setCodingError] = useState<string | null>(null);
 
-  const codingScope: CodingScope = {
-    period: filters.period,
-    from: filters.from,
-    to: filters.to,
-    channel: filters.channel,
-    q: filters.q,
-    neg: filters.neg,
-    sflag: filters.sflag,
-  };
+  const codingScope: CodingScope = filterScope;
 
   const rangeLabel = describeRange(
     filters.period,
@@ -469,9 +533,6 @@ export function ArticlesView({
   }
 
   const colCount = 8 + (canCurate ? 2 : 0);
-  const allOnPageSelected =
-    excludableIds.length > 0 && selected.size >= excludableIds.length;
-
   return (
     <>
       <div className="panel-head">
@@ -621,7 +682,7 @@ export function ArticlesView({
           </span>
         </div>
 
-        {canCurate && selected.size > 0 && (
+        {canCurate && selectionCount > 0 && (
           <div
             className="table-toolbar"
             style={{
@@ -630,18 +691,30 @@ export function ArticlesView({
               borderBottom: "1px solid var(--line)",
             }}
           >
-            <span style={{ color: "var(--teal)", fontWeight: 600, fontSize: 13 }}>
-              {selected.size} selected
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ color: "var(--teal)", fontWeight: 600, fontSize: 13 }}>
+                {selectionCount}{allFilteredSelected ? " filtered" : ""} selected
+              </span>
+              {!allFilteredSelected && selectableTotal > selectionCount && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={selectAllFiltered}
+                  style={{ color: "var(--teal)" }}
+                >
+                  Select all {selectableTotal} filtered
+                </button>
+              )}
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button className="btn btn-sm" onClick={() => setSelected(new Set())}>
+              <button className="btn btn-sm" onClick={clearSelection}>
                 Clear
               </button>
               <button
                 className="btn btn-sm btn-danger"
                 onClick={() => setBulkOpen(true)}
               >
-                Exclude {selected.size} selected
+                Exclude {selectionCount} selected
               </button>
             </div>
           </div>
@@ -668,7 +741,7 @@ export function ArticlesView({
                         ref={(el) => {
                           if (el)
                             el.indeterminate =
-                              selected.size > 0 && !allOnPageSelected;
+                            selectedOnPageCount > 0 && !allOnPageSelected;
                         }}
                         onChange={toggleAll}
                         disabled={excludableIds.length === 0}
@@ -704,7 +777,7 @@ export function ArticlesView({
                         <input
                           type="checkbox"
                           aria-label={`Select ${a.headline}`}
-                          checked={selected.has(a.id)}
+                          checked={isRowSelected(a.id)}
                           disabled={a.status === "excluded"}
                           onChange={() => toggleRow(a.id)}
                         />
@@ -958,9 +1031,9 @@ export function ArticlesView({
 
       <ConfirmModal
         open={bulkOpen}
-        title={`Exclude ${selected.size} article${selected.size === 1 ? "" : "s"}?`}
+        title={`Exclude ${selectionCount} article${selectionCount === 1 ? "" : "s"}?`}
         destructive
-        confirmLabel={`Exclude ${selected.size}`}
+        confirmLabel={`Exclude ${selectionCount}`}
         busy={bulkBusy}
         onConfirm={runBulk}
         onCancel={() => setBulkOpen(false)}

@@ -1,12 +1,11 @@
 import { createClient } from "@/lib/supabase/server";
 import { getSessionContext } from "@/lib/auth";
 import {
-  applyRange,
   parseIsoDate,
   parsePeriodKey,
-  resolvePeriod,
   type PeriodKey,
 } from "@/lib/articles/period";
+import { applyArticleFilters } from "@/lib/articles/filter";
 import { ArticlesView, type ArticleRow } from "./ArticlesView";
 
 export const dynamic = "force-dynamic";
@@ -82,30 +81,36 @@ export default async function ArticlesPage({
   const supabase = await createClient();
   const f = parse(await searchParams);
 
-  const range = resolvePeriod(f.period, { from: f.from, to: f.to });
   const sortCol = f.sort === "mentions" ? "keyword_mention_count" : "published_at";
 
-  let query = supabase
+  let query = applyArticleFilters(
+    supabase
     .from("articles")
     .select(
       "id, headline, url, media, source_channel, published_at, matched_keywords, matched_negative_keywords, keyword_mention_count, word_count, status, ai_sorting_status, ai_sorting_flagged, ai_sorting_reasoning, coded_status, ai_sentiment, ai_themes, ai_relevance_score, impact_rationale",
       { count: "exact" }
-    );
+    ),
+    f
+  );
 
-  if (f.status !== "all") query = query.eq("status", f.status);
-  if (f.channel !== "all") query = query.eq("source_channel", f.channel);
-  if (f.neg) query = query.not("matched_negative_keywords", "is", null);
-  if (f.sflag) query = query.eq("ai_sorting_flagged", true);
-  if (f.q) query = query.ilike("headline", `%${f.q}%`);
-  query = applyRange(query, range);
+  // The panel's "all" status can include rows already excluded. They remain
+  // visible for review but are not selectable for another exclusion, so the
+  // selectable count is computed independently from the visible-row count.
+  const selectableQuery = applyArticleFilters(
+    supabase.from("articles").select("id", { count: "exact", head: true }),
+    f
+  ).neq("status", "excluded");
 
   const from = (f.page - 1) * PAGE_SIZE;
   const to = from + PAGE_SIZE - 1;
 
-  const { data, count } = await query
-    .order(sortCol, { ascending: f.dir === "asc", nullsFirst: false })
-    .order("ingested_at", { ascending: false })
-    .range(from, to);
+  const [{ data, count }, { count: selectableCount }] = await Promise.all([
+    query
+      .order(sortCol, { ascending: f.dir === "asc", nullsFirst: false })
+      .order("ingested_at", { ascending: false })
+      .range(from, to),
+    selectableQuery,
+  ]);
 
   const rows = (data ?? []) as ArticleRow[];
   const total = count ?? 0;
@@ -114,6 +119,7 @@ export default async function ArticlesPage({
     <ArticlesView
       rows={rows}
       total={total}
+      selectableTotal={selectableCount ?? 0}
       pageSize={PAGE_SIZE}
       canCurate={ctx.canCurate}
       filters={{
